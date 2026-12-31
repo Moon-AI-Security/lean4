@@ -983,12 +983,21 @@ private def decodeHexDigit (s : String) (i : String.Pos.Raw) : Option (Nat × St
   else none
 
 private partial def decodeHexLitAux (s : String) (i : String.Pos.Raw) (val : Nat) : Option Nat :=
-  if String.Internal.atEnd s i then some val
-  else match decodeHexDigit s i with
-    | some (d, i) => decodeHexLitAux s i (16*val + d)
-    | none        =>
-      if String.Internal.get s i == '_' then decodeHexLitAux s (String.Internal.next s i) val
-      else none
+  go i val 0 1
+where
+  -- The prefix read so far represents acc * scale + chunk. Batch 15 digits so that
+  -- chunk and scale fit in scalar Nats on 64-bit targets even when acc is large.
+  go (i : String.Pos.Raw) (acc chunk scale : Nat) : Option Nat :=
+    if String.Internal.atEnd s i then some (if acc == 0 then chunk else acc * scale + chunk)
+    else match decodeHexDigit s i with
+      | some (d, i) =>
+        let chunk := 16 * chunk + d
+        let scale := 16 * scale
+        if scale == 0x1000000000000000 then go i (acc * scale + chunk) 0 1
+        else go i acc chunk scale
+      | none =>
+        if String.Internal.get s i == '_' then go (String.Internal.next s i) acc chunk scale
+        else none
 
 /--
 The value of the decimal digits of `s`, which may contain `_` anywhere, or `none` if `s` contains
