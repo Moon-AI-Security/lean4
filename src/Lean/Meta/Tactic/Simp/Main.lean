@@ -32,6 +32,9 @@ register_builtin_option debug.simp.check.have : Bool := {
 builtin_initialize congrHypothesisExceptionId : InternalExceptionId ←
   registerInternalExceptionId `congrHypothesisFailed
 
+builtin_initialize dsimpFastBailExceptionId : InternalExceptionId ←
+  registerInternalExceptionId `dsimpFastBail
+
 def throwCongrHypothesisFailed : MetaM α :=
   throw <| Exception.internal congrHypothesisExceptionId
 
@@ -515,6 +518,746 @@ Auxiliary `dsimproc` for not visiting `Char` literal subterms.
 -/
 private def doNotVisitCharLit : DSimproc := doNotVisit isCharLit ``Char.ofNat
 
+private def trieHasNoDsimpRule (useBackward : Bool) : Nat → DiscrTree.Trie SimpTheorem → Bool
+  | 0, _ => false
+  | _, .lazy _ => false
+  | fuel + 1, .chain _ child => trieHasNoDsimpRule useBackward fuel child
+  | _, .suffix _ _ thm => !(thm.rfl || (useBackward && thm.backwardRfl))
+  | fuel + 1, .node vs children =>
+    vs.all (fun thm => !(thm.rfl || (useBackward && thm.backwardRfl))) &&
+    children.all (fun (_, c) => trieHasNoDsimpRule useBackward fuel c)
+
+private def treeHasNoDsimpRule (tree : SimpTheoremTree) (useBackward : Bool) : Bool :=
+  if tree.root.isEmpty then
+    true
+  else
+    match tree.root.foldlM (init := (0 : Nat)) (fun cnt _ trie =>
+      if cnt >= 16 then
+        none
+      else if trieHasNoDsimpRule useBackward 32 trie then
+        some (cnt + 1)
+      else
+        none) with
+    | some _ => true
+    | none => false
+
+private def canUseFastDSimp (ctx : Context) (simprocs : SimprocsArray) (opts : Options) : Bool :=
+  let useBackward := backward.defeqAttrib.useBackward.get opts
+  ctx.config.dsimp &&
+  !ctx.config.singlePass &&
+  !debug.tactic.simp.checkDefEqAttr.get opts &&
+  simprocs.all (fun s => s.pre.root.isEmpty && s.post.root.isEmpty) &&
+  ctx.simpTheorems.all (fun thms =>
+    treeHasNoDsimpRule thms.pre useBackward && treeHasNoDsimpRule thms.post useBackward)
+
+private def doNotVisitNoPost (pred : Expr → Bool) (declName : Name) : DSimproc := fun e => do
+  if pred e then
+    if (← readThe Simp.Context).isDeclToUnfold declName then
+      return .continue e
+    else
+      return .done e
+  else
+    return .continue e
+
+private def isSyntacticCtorApp (env : Environment) (e : Expr) : Bool :=
+  match e.getAppFn with
+  | .const declName _ => env.isConstructor declName
+  | _ => false
+
+private def typeMayBeClass (env : Environment) : Nat → Expr → Bool
+  | 0, _ => true
+  | fuel + 1, e =>
+    match e with
+    | .forallE _ _ b _ => typeMayBeClass env fuel b
+    | .mdata _ b => typeMayBeClass env fuel b
+    | .sort _ | .lit _ => false
+    | .const declName _ =>
+      if isClass env declName then
+        true
+      else
+        match env.find? declName with
+        | some (.inductInfo _) => false
+        | some (.defnInfo val) => typeMayBeClass env fuel val.value
+        | some (.axiomInfo _) | some (.opaqueInfo _) => false
+        | _ => true
+    | .app .. =>
+      match e.getAppFn with
+      | .const declName _ =>
+        if isClass env declName then
+          true
+        else
+          match env.find? declName with
+          | some (.inductInfo _) => false
+          | some (.defnInfo val) => typeMayBeClass env fuel val.value
+          | some (.axiomInfo _) | some (.opaqueInfo _) => false
+          | _ => true
+      | _ => true
+    | _ => true
+
+private def mayReturnSort (env : Environment) : Nat → Expr → Bool
+  | 0, _ => true
+  | fuel + 1, e =>
+    match e with
+    | .sort _ => true
+    | .forallE _ _ b _ => mayReturnSort env fuel b
+    | .mdata _ b => mayReturnSort env fuel b
+    | .const declName _ =>
+      match env.find? declName with
+      | some (.defnInfo val) => mayReturnSort env fuel val.value
+      | some (.inductInfo _) | some (.axiomInfo _) | some (.opaqueInfo _) => false
+      | _ => true
+    | .app .. =>
+      match e.getAppFn with
+      | .const declName _ =>
+        match env.find? declName with
+        | some (.defnInfo val) => mayReturnSort env fuel val.value
+        | some (.inductInfo _) | some (.axiomInfo _) | some (.opaqueInfo _) => false
+        | _ => true
+      | _ => true
+    | _ => false
+
+private def isAppliedProp (type : Expr) : Nat → Bool
+  | 0 => type.isProp
+  | n + 1 =>
+    match type with
+    | .forallE _ _ b _ => isAppliedProp b n
+    | .mdata _ b => isAppliedProp b (n + 1)
+    | _ => false
+
+private partial def typeMayHideClassBinder (env : Environment) (dsimpProofs : Bool)
+    (indMemo : IO.Ref (Std.HashMap Name Bool)) (e : Expr) : IO Bool :=
+  checkType 24 {} none e
+where
+  checkInduct (fuel : Nat) (visiting : NameSet) (declName : Name) (indVal : InductiveVal) : IO Bool := do
+    if visiting.contains declName then
+      return false
+    if let some cached := (← indMemo.get)[declName]? then
+      return cached
+    let useFuel := if visiting.isEmpty then 24 else fuel
+    let visiting' := visiting.insert declName
+    let mut found := false
+    for ctorName in indVal.ctors do
+      if let some (.ctorInfo ctorVal) := env.find? ctorName then
+        if ← checkCtorFields useFuel visiting' indVal.numParams 0 ctorVal.type then
+          found := true
+          break
+      else
+        found := true
+        break
+    if visiting.isEmpty then
+      indMemo.modify (·.insert declName found)
+    return found
+
+  checkCtorFields (fuel : Nat) (visiting : NameSet) (remParams : Nat) (fieldDepth : Nat) (e : Expr) : IO Bool := do
+    match e.consumeMData with
+    | .forallE _ d b _ =>
+      if remParams > 0 then
+        checkCtorFields fuel visiting (remParams - 1) fieldDepth b
+      else
+        let fieldHas ← match d with
+          | .bvar idx => pure (decide (idx < fieldDepth))
+          | _ => checkType fuel visiting (some fieldDepth) d
+        if fieldHas then
+          return true
+        checkCtorFields fuel visiting 0 (fieldDepth + 1) b
+    | _ => return false
+
+  checkArgsByType (fuel : Nat) (visiting : NameSet) (paramDepth : Option Nat) (ty : Expr) (args : Array Expr) : IO Bool := do
+    let mut curTy := ty
+    for a in args do
+      match curTy.consumeMData with
+      | .forallE _ paramTy body _ =>
+        curTy := body
+        if mayReturnSort env 4 paramTy then
+          if ← checkType fuel visiting paramDepth a then
+            return true
+      | _ =>
+        if ← checkType fuel visiting paramDepth a then
+          return true
+    return false
+
+  checkType (fuel : Nat) (visiting : NameSet) (paramDepth : Option Nat) (e : Expr) : IO Bool := do
+    match fuel with
+    | 0 => return true
+    | fuel + 1 =>
+      match e with
+      | .lit _ => return false
+      | .sort _ => return true
+      | .mdata _ b => checkType fuel visiting paramDepth b
+      | .lam _ _ b _ => checkType fuel visiting (paramDepth.map (· + 1)) b
+      | .bvar idx =>
+        match paramDepth with
+        | some fd => return idx < fd
+        | none => return true
+      | .forallE _ d b _ =>
+        if typeMayBeClass env fuel d then
+          return true
+        if ← checkType fuel visiting paramDepth d then
+          return true
+        checkType fuel visiting (paramDepth.map (· + 1)) b
+      | .const declName _ =>
+        match env.find? declName with
+        | some (.inductInfo indVal) =>
+          if !dsimpProofs && isAppliedProp indVal.type 0 then
+            return false
+          checkInduct fuel visiting declName indVal
+        | some (.defnInfo val) =>
+          if !dsimpProofs && isAppliedProp val.type 0 then
+            return false
+          checkType fuel visiting none val.value
+        | some (.axiomInfo _) | some (.opaqueInfo _) => return false
+        | _ => return true
+      | .app .. =>
+        match e.getAppFn with
+        | .const declName _ =>
+          let args := e.getAppArgs
+          match env.find? declName with
+          | some (.inductInfo indVal) =>
+            if !dsimpProofs && isAppliedProp indVal.type args.size then
+              return false
+            if ← checkArgsByType fuel visiting paramDepth indVal.type args then
+              return true
+            checkInduct fuel visiting declName indVal
+          | some (.defnInfo val) =>
+            if !dsimpProofs && isAppliedProp val.type args.size then
+              return false
+            if ← checkArgsByType fuel visiting paramDepth val.type args then
+              return true
+            checkType fuel visiting paramDepth (val.value.beta args)
+          | some (.quotInfo val) =>
+            if val.kind == .type && args.size == 2 then
+              checkType fuel visiting paramDepth args[0]!
+            else
+              return true
+          | some (.axiomInfo val) | some (.opaqueInfo val) =>
+            if !dsimpProofs && isAppliedProp val.type args.size then
+              return false
+            checkArgsByType fuel visiting paramDepth val.type args
+          | _ => return true
+        | .bvar idx =>
+          match paramDepth with
+          | some fd =>
+            if idx < fd then
+              return true
+            for a in e.getAppArgs do
+              match a with
+              | .bvar k =>
+                if k >= fd then
+                  return true
+              | _ =>
+                if ← checkType fuel visiting paramDepth a then
+                  return true
+            return false
+          | none => return true
+        | _ => return true
+      | _ => return true
+
+private def reduceProjPre? (e : Expr) (lazyLets : FVarIdMap Expr) (skipInstances : Bool) : SimpM (Option Expr) := do
+  match e with
+  | .proj _ i c =>
+    let c := match c with
+      | .fvar fid => (lazyLets.get? fid).getD c
+      | _ => c
+    withSimpMetaConfig <| projectCore? c i
+  | .app .. =>
+    matchConst e.getAppFn (fun _ => pure none) fun cinfo _ => do
+      match (← getProjectionFnInfo? cinfo.name) with
+      | none => return none
+      | some projInfo =>
+        let numArgs := e.getAppNumArgs
+        if numArgs <= projInfo.numParams then
+          return none
+        if skipInstances && numArgs > projInfo.numParams + 1 then
+          return none
+        let env ← getEnv
+        withSimpMetaConfig do
+          let major := e.getArg! projInfo.numParams
+          if let .fvar fid := major then
+            if let some v := lazyLets.get? fid then
+              if isSyntacticCtorApp env v then
+                let args := e.getAppArgs.set! projInfo.numParams v
+                return (← reduceProjFn? (mkAppN e.getAppFn args))
+              else
+                return none
+          if isSyntacticCtorApp env major then
+            reduceProjFn? e
+          else
+            return none
+  | _ => return none
+
+private def countHeadLams (n : Nat) : Expr → Nat
+  | .lam _ _ b _ => countHeadLams (n + 1) b
+  | .mdata _ b => countHeadLams n b
+  | _ => n
+
+private def collectHeadLamDomains (n : Nat) (acc : Array Expr) : Expr → Array Expr
+  | .lam _ d b _ =>
+    if n == 0 then acc else collectHeadLamDomains (n - 1) (acc.push d) b
+  | .mdata _ b => collectHeadLamDomains n acc b
+  | _ => acc
+
+private def countHeadForalls (n : Nat) : Expr → Nat
+  | .forallE _ _ b _ => countHeadForalls (n + 1) b
+  | .mdata _ b => countHeadForalls n b
+  | _ => n
+
+private def recMinorParamCounts (recVal : RecursorVal) : Option (Array Nat) := Id.run do
+  let mut t := recVal.type
+  for _ in *...(recVal.numParams + recVal.numMotives) do
+    match t.consumeMData with
+    | .forallE _ _ b _ => t := b
+    | _ => return none
+  let mut counts := Array.mkEmpty recVal.numMinors
+  for _ in *...recVal.numMinors do
+    match t.consumeMData with
+    | .forallE _ d b _ =>
+      counts := counts.push (countHeadForalls 0 d)
+      t := b
+    | _ => return none
+  return some counts
+
+private partial def reduceLazy (e : Expr) : SimpM Expr := do
+  let cfg ← getConfig
+  if !cfg.beta || !cfg.zeta then
+    return ← reduce e
+  let env ← getEnv
+  let shouldZeta (nondep : Bool) : Bool := !nondep || cfg.zetaHave
+  let substBound (bound : Array (Expr × Expr)) (t : Expr) : Expr :=
+    if bound.isEmpty || !t.hasFVar then
+      t
+    else
+      Id.run do
+        let mut r := t
+        let mut i := bound.size
+        while i > 0 do
+          i := i - 1
+          let (x, v) := bound[i]!
+          if r.containsFVar x.fvarId! then
+            r := r.replaceFVar x v
+        return r
+  let rec substHeadLazy (lazyMap : FVarIdMap Expr) : Expr → Option Expr
+    | .fvar fid => lazyMap.get? fid
+    | .mdata md b => (substHeadLazy lazyMap b).map (.mdata md)
+    | _ => none
+  let rec go (lazyMap : FVarIdMap Expr) (bound : Array (Expr × Expr)) (cur : Expr) : SimpM Expr := withIncRecDepth do
+    if !lazyMap.isEmpty then
+      match cur with
+      | .fvar fid =>
+        if let some v := lazyMap.get? fid then
+          return ← go lazyMap bound v
+      | .mdata .. =>
+        if let some v := substHeadLazy lazyMap cur then
+          return ← go lazyMap bound v
+      | .app .. =>
+        if let some v := substHeadLazy lazyMap cur.getAppFn then
+          return ← go lazyMap bound (mkAppN v cur.getAppArgs)
+      | _ => pure ()
+    if let .letE _ _ _ b nondep := cur then
+      if shouldZeta nondep then
+        let rec collectLets (curLazy : FVarIdMap Expr) (fvars : Array Expr)
+            (curBound : Array (Expr × Expr)) (t : Expr) : SimpM Expr := do
+          match t with
+          | .letE n ty v b nondep =>
+            if shouldZeta nondep then
+              let tyInst := ty.instantiateRev fvars
+              let vInst := v.instantiateRev fvars
+              withLetDecl n tyInst vInst (nondep := nondep) fun x =>
+                collectLets (curLazy.insert x.fvarId! vInst) (fvars.push x) (curBound.push (x, vInst)) b
+            else
+              go curLazy curBound (t.instantiateRev fvars)
+          | t =>
+            go curLazy curBound (t.instantiateRev fvars)
+        return ← collectLets lazyMap #[] bound cur
+      else if cfg.zetaUnused && !b.hasLooseBVars then
+        return ← go lazyMap bound (consumeUnusedLet b)
+      else
+        return substBound bound cur
+    let f := cur.getAppFn
+    if f.isMVar then
+      let cur' ← instantiateMVars cur
+      if cur' != cur then
+        return ← go lazyMap bound cur'
+    let cur' ← withSimpMetaConfig do
+      if f.isHeadBetaTargetFn false then
+        return f.betaRev cur.getAppRevArgs
+      if cfg.proj then
+        if let .proj sName idx s := cur then
+          let curForProj :=
+            if !bound.isEmpty && s.hasFVar && !isSyntacticCtorApp env s then
+              Expr.proj sName idx (substBound bound s)
+            else
+              cur
+          if let some r ← reduceProj? curForProj then
+            return r
+        if cur.isApp then
+          if let .const declName _ := f then
+            if let some projInfo ← getProjectionFnInfo? declName then
+              let curForProjFn :=
+                if !bound.isEmpty && cur.getAppNumArgs > projInfo.numParams then
+                  let major := cur.getArg! projInfo.numParams
+                  if major.hasFVar && !isSyntacticCtorApp env major then
+                    let args := cur.getAppArgs.set! projInfo.numParams (substBound bound major)
+                    mkAppN f args
+                  else
+                    cur
+                else
+                  cur
+              if let some r ← reduceProjFn? curForProjFn then
+                return r
+      if cfg.iota then
+        let eClean := cur.consumeMData
+        if eClean.isApp then
+          if let .const declName _ := eClean.getAppFn then
+            let curForIota ← do
+              if bound.isEmpty || !eClean.hasFVar then
+                pure cur
+              else if let some info ← getMatcherInfo? declName then
+                let args := eClean.getAppArgs
+                let prefixSz := info.numParams + 1 + info.numDiscrs
+                if args.size >= prefixSz + info.numAlts then
+                  let mut argsMut := args
+                  for i in *...prefixSz do
+                    argsMut := argsMut.set! i (substBound bound argsMut[i]!)
+                  pure (mkAppN eClean.getAppFn argsMut)
+                else
+                  pure cur
+              else
+                match env.find? declName with
+                | some (.recInfo recVal) =>
+                  let args := eClean.getAppArgs
+                  let majorIdx := recVal.getMajorIdx
+                  if args.size > majorIdx then
+                    let mut argsMut := args
+                    for i in *...recVal.numParams do
+                      argsMut := argsMut.set! i (substBound bound argsMut[i]!)
+                    for i in recVal.getFirstIndexIdx...majorIdx do
+                      argsMut := argsMut.set! i (substBound bound argsMut[i]!)
+                    let major := argsMut[majorIdx]!
+                    if major.hasFVar && !isSyntacticCtorApp env major then
+                      argsMut := argsMut.set! majorIdx (substBound bound major)
+                    pure (mkAppN eClean.getAppFn argsMut)
+                  else
+                    pure cur
+                | some (.quotInfo _) =>
+                  pure (substBound bound eClean)
+                | _ => pure cur
+            if let some r ← reduceRecMatcher? curForIota then
+              return r
+      let curForUnfold :=
+        if !bound.isEmpty && cur.hasFVar then
+          match f with
+          | .const fName _ =>
+            if cfg.autoUnfold || hasSmartUnfoldingDecl env fName then
+              substBound bound cur
+            else
+              cur
+          | _ => cur
+        else
+          cur
+      match (← unfold? curForUnfold) with
+      | some r =>
+        trace[Meta.Tactic.simp.rewrite] "unfold {.ofConst f}, {curForUnfold} ==> {r}"
+        recordSimpTheorem (.decl f.constName!)
+        return r
+      | none => foldRawNatLit cur
+    if cur' != cur then
+      go lazyMap bound cur'
+    else
+      return substBound bound cur
+  go {} #[] e
+
+private def dsimpReduceLazy : DSimproc := fun e => do
+  let mut eNew ← reduceLazy e
+  if eNew.isFVar then
+    eNew ← reduceFVar (← getConfig) (← getSimpTheorems) eNew
+  if eNew != e then return .visit eNew else return .done e
+
+private partial def dsimpTransformFast (input : Expr) (cache : ExprStructMap Expr)
+    (cfg : Config) (pre post : DSimproc) : SimpM (Expr × ExprStructMap Expr) := do
+  let env ← getEnv
+  let dsimpProofs := backward.dsimp.proofs.get (← getOptions)
+  let indMemo ← IO.mkRef ({} : Std.HashMap Name Bool)
+  let usedLetOnly := cfg.zeta || cfg.zetaUnused
+  let skipInstances := !cfg.instances
+  let shouldZeta (nondep : Bool) : Bool := cfg.zeta && (!nondep || cfg.zetaHave)
+  let shouldBeLazy (nondep : Bool) (t : Expr) : SimpM Bool := do
+    if !shouldZeta nondep then
+      return false
+    if skipInstances then
+      return !(← typeMayHideClassBinder env dsimpProofs indMemo t)
+    return true
+  let rec visit (lazyLets : FVarIdMap Expr) (e : Expr) : MonadCacheT ExprStructEq Expr SimpM Expr :=
+    checkCache { val := e : ExprStructEq } fun _ => Meta.withIncRecDepth do
+      (Core.checkSystem "transform" : MetaM Unit)
+      let rec visitPost (e : Expr) : MonadCacheT ExprStructEq Expr SimpM Expr := do
+        match (← post e) with
+        | .done e      => pure e
+        | .visit e     => visit lazyLets e
+        | .continue e? => pure (e?.getD e)
+      let rec visitLambda (fvars : Array Expr) (e : Expr) : MonadCacheT ExprStructEq Expr SimpM Expr := do
+        match e with
+        | .lam n d b c =>
+          withLocalDecl n c (← visit lazyLets (d.instantiateRev fvars)) fun x =>
+            visitLambda (fvars.push x) b
+        | e => visitPost (← mkLambdaFVars (usedLetOnly := usedLetOnly) fvars (← visit lazyLets (e.instantiateRev fvars)))
+      let rec visitForall (fvars : Array Expr) (e : Expr) : MonadCacheT ExprStructEq Expr SimpM Expr := do
+        match e with
+        | .forallE n d b c =>
+          withLocalDecl n c (← visit lazyLets (d.instantiateRev fvars)) fun x =>
+            visitForall (fvars.push x) b
+        | e => visitPost (← mkForallFVars (usedLetOnly := usedLetOnly) fvars (← visit lazyLets (e.instantiateRev fvars)))
+      let finishLazy (curLazy : FVarIdMap Expr) (fvars : Array Expr)
+          (bound : Array (Expr × Expr × FVarIdMap Expr)) (e : Expr) : MonadCacheT ExprStructEq Expr SimpM Expr := do
+        let mut body ← visit curLazy (e.instantiateRev fvars)
+        let mut replaced := false
+        if !bound.isEmpty && body.hasFVar then
+          let mut i := bound.size
+          while i > 0 do
+            i := i - 1
+            let (x, v, outerLazy) := bound[i]!
+            if body.containsFVar x.fvarId! then
+              let vSimp ← visit outerLazy v
+              body := body.replaceFVar x vSimp
+              replaced := true
+        if replaced then
+          visit lazyLets body
+        else
+          visitPost body
+      let rec visitLetLazy (curLazy : FVarIdMap Expr) (fvars : Array Expr)
+          (bound : Array (Expr × Expr × FVarIdMap Expr)) (e : Expr) : MonadCacheT ExprStructEq Expr SimpM Expr := do
+        match e with
+        | .letE n t v b nondep =>
+          let tInst := t.instantiateRev fvars
+          if ← shouldBeLazy nondep tInst then
+            let vInst := v.instantiateRev fvars
+            withLetDecl n tInst vInst (nondep := nondep) fun x =>
+              visitLetLazy (curLazy.insert x.fvarId! vInst) (fvars.push x) (bound.push (x, vInst, curLazy)) b
+          else
+            finishLazy curLazy fvars bound e
+        | e => finishLazy curLazy fvars bound e
+      let rec visitLetEager (fvars : Array Expr) (e : Expr) : MonadCacheT ExprStructEq Expr SimpM Expr := do
+        match e with
+        | .letE n t v b nondep =>
+          let tInst := t.instantiateRev fvars
+          if !(← shouldBeLazy nondep tInst) then
+            withLetDecl n (← visit lazyLets tInst) (← visit lazyLets (v.instantiateRev fvars)) (nondep := nondep) fun x =>
+              visitLetEager (fvars.push x) b
+          else
+            visitPost (← mkLetFVars (usedLetOnly := usedLetOnly) (generalizeNondepLet := false) fvars (← visit lazyLets (e.instantiateRev fvars)))
+        | e =>
+          visitPost (← mkLetFVars (usedLetOnly := usedLetOnly) (generalizeNondepLet := false) fvars (← visit lazyLets (e.instantiateRev fvars)))
+      let visitApp (e : Expr) : MonadCacheT ExprStructEq Expr SimpM Expr :=
+        e.withApp fun f args => do
+        let fOrig := f
+        let f ← visit lazyLets f
+        if skipInstances then
+          let infos := (← getFunInfoNArgs f args.size).paramInfo
+          let mut args := args.toVector
+          for h : i in *...args.size do
+            let arg := args[i]
+            if h : i < infos.size then
+              let info := infos[i]
+              if info.isInstance then
+                if !fOrig.isConst then
+                  throw <| Exception.internal dsimpFastBailExceptionId
+                continue
+              args := args.set i (← visit lazyLets arg)
+            else
+              args := args.set i (← visit lazyLets arg)
+          visitPost (mkAppN f args.toArray)
+        else
+          visitPost (mkAppN f (← args.mapM (visit lazyLets)))
+      let visitArgAt (argsMut : Array Expr) (infos : Array ParamInfo) (i : Nat) :
+          MonadCacheT ExprStructEq Expr SimpM (Array Expr) := do
+        let isInst := skipInstances && (if h : i < infos.size then infos[i].isInstance else false)
+        if isInst then
+          return argsMut
+        else
+          let a := argsMut[i]!
+          let a' ← visit lazyLets a
+          return if a' != a then argsMut.set! i a' else argsMut
+      let preReduce? (e : Expr) : MonadCacheT ExprStructEq Expr SimpM TransformStep := do
+        if !lazyLets.isEmpty then
+          match e with
+          | .fvar fid =>
+            if let some v := lazyLets.get? fid then
+              if v != e then return .visit v
+          | .app .. =>
+            if let .fvar fid := e.getAppFn then
+              if let some v := lazyLets.get? fid then
+                let e' := mkAppN v e.getAppArgs
+                if e' != e then return .visit e'
+          | _ => pure ()
+        let f := e.getAppFn
+        if f.isMVar then
+          let e' ← instantiateMVars e
+          if e' != e then return .visit e'
+        if cfg.beta && f.isHeadBetaTargetFn false then
+          let args := e.getAppArgs
+          let numConsumed := min (countHeadLams 0 f) args.size
+          if numConsumed > 0 && (!skipInstances || args.size == numConsumed) then
+            let mut bailBeta := false
+            if skipInstances then
+              for d in collectHeadLamDomains numConsumed #[] f do
+                if ← typeMayHideClassBinder env dsimpProofs indMemo d then
+                  bailBeta := true
+                  break
+            if !bailBeta then
+              let mut argsMut := args
+              if skipInstances then
+                let infos := (← getFunInfoNArgs f numConsumed).paramInfo
+                if infos.any (·.isInstance) then
+                  throw <| Exception.internal dsimpFastBailExceptionId
+                for i in *...numConsumed do
+                  argsMut ← visitArgAt argsMut infos i
+              else
+                for i in *...numConsumed do
+                  let a := argsMut[i]!
+                  let a' ← visit lazyLets a
+                  if a' != a then
+                    argsMut := argsMut.set! i a'
+              let e' := f.betaRev argsMut.reverse
+              if e' != e then return .visit e'
+        if cfg.proj then
+          if let some e' ← reduceProjPre? e lazyLets skipInstances then
+            if e' != e then return .visit e'
+        if cfg.iota && e.isApp then
+          if let .const declName _ := f then
+            if let some info ← getMatcherInfo? declName then
+              let args := e.getAppArgs
+              let prefixSz := info.numParams + 1 + info.numDiscrs
+              let arity := prefixSz + info.numAlts
+              if args.size >= arity && (!skipInstances || args.size == arity) then
+                let infos ← if skipInstances then pure (← getFunInfoNArgs f prefixSz).paramInfo else pure #[]
+                let mut argsMut := args
+                for i in *...info.numParams do
+                  argsMut ← visitArgAt argsMut infos i
+                for i in (info.numParams + 1)...prefixSz do
+                  argsMut ← visitArgAt argsMut infos i
+                let matApp := if argsMut.size == arity then mkAppN f argsMut else mkAppN f argsMut[*...arity]
+                if let .reduced r ← withSimpMetaConfig <| reduceMatcher? matApp then
+                  let mut bailMatch := false
+                  if skipInstances then
+                    let altParams := info.altNumParams
+                    for j in *...info.numAlts do
+                      let alt := args[prefixSz + j]!
+                      let numAltParams := altParams[j]!
+                      if countHeadLams 0 alt < numAltParams then
+                        bailMatch := true
+                        break
+                      for d in collectHeadLamDomains numAltParams #[] alt do
+                        if ← typeMayHideClassBinder env dsimpProofs indMemo d then
+                          bailMatch := true
+                          break
+                      if bailMatch then break
+                  if !bailMatch then
+                    let e' := if args.size == arity then r else mkAppN r args[arity...*]
+                    if e' != e then return .visit e'
+            else
+              match env.find? declName with
+              | some (.recInfo recVal) =>
+                let args := e.getAppArgs
+                let majorIdx := recVal.getMajorIdx
+                let arity := majorIdx + 1
+                if args.size >= arity && (!skipInstances || args.size == arity) then
+                  let infos ← if skipInstances then pure (← getFunInfoNArgs f arity).paramInfo else pure #[]
+                  let mut argsMut := args
+                  for i in *...recVal.numParams do
+                    argsMut ← visitArgAt argsMut infos i
+                  for i in recVal.getFirstIndexIdx...arity do
+                    argsMut ← visitArgAt argsMut infos i
+                  let recApp := if argsMut.size == arity then mkAppN f argsMut else mkAppN f argsMut[*...arity]
+                  if let some r ← withSimpMetaConfig <| reduceRecMatcher? recApp then
+                    let mut bailRec := false
+                    if skipInstances then
+                      match recMinorParamCounts recVal with
+                      | none => bailRec := true
+                      | some minorCounts =>
+                        for j in *...recVal.numMinors do
+                          let minor := args[recVal.numParams + recVal.numMotives + j]!
+                          let numMinorParams := minorCounts[j]!
+                          if countHeadLams 0 minor < numMinorParams then
+                            bailRec := true
+                            break
+                          for d in collectHeadLamDomains numMinorParams #[] minor do
+                            if ← typeMayHideClassBinder env dsimpProofs indMemo d then
+                              bailRec := true
+                              break
+                          if bailRec then break
+                    if !bailRec then
+                      let e' := if args.size == arity then r else mkAppN r args[arity...*]
+                      if e' != e then return .visit e'
+              | some (.defnInfo _) =>
+                if isCasesOnRecursor env declName then
+                  if let some (.inductInfo indVal) := env.find? declName.getPrefix then
+                    if indVal.all.length == 1 then
+                      let args := e.getAppArgs
+                      let majorIdx := indVal.numParams + 1 + indVal.numIndices
+                      let arity := majorIdx + 1 + indVal.numCtors
+                      if args.size >= arity && (!skipInstances || args.size == arity) then
+                        let infos ← if skipInstances then pure (← getFunInfoNArgs f (majorIdx + 1)).paramInfo else pure #[]
+                        let mut argsMut := args
+                        for i in *...indVal.numParams do
+                          argsMut ← visitArgAt argsMut infos i
+                        for i in (indVal.numParams + 1)...(majorIdx + 1) do
+                          argsMut ← visitArgAt argsMut infos i
+                        let casesApp := if argsMut.size == arity then mkAppN f argsMut else mkAppN f argsMut[*...arity]
+                        if let some r ← withSimpMetaConfig <| reduceRecMatcher? casesApp then
+                          let mut bailCases := false
+                          if skipInstances then
+                            let mut j := 0
+                            for ctorName in indVal.ctors do
+                              if let some (.ctorInfo ctorVal) := env.find? ctorName then
+                                let minor := args[majorIdx + 1 + j]!
+                                let numMinorParams := ctorVal.numFields
+                                if countHeadLams 0 minor < numMinorParams then
+                                  bailCases := true
+                                  break
+                                for d in collectHeadLamDomains numMinorParams #[] minor do
+                                  if ← typeMayHideClassBinder env dsimpProofs indMemo d then
+                                    bailCases := true
+                                    break
+                                if bailCases then break
+                              else
+                                bailCases := true
+                                break
+                              j := j + 1
+                          if !bailCases then
+                            let e' := if args.size == arity then r else mkAppN r args[arity...*]
+                            if e' != e then return .visit e'
+              | _ => pure ()
+        if let .letE _ _ _ b nondep := e then
+          if !shouldZeta nondep && cfg.zetaUnused && !b.hasLooseBVars then
+            let e' := consumeUnusedLet b
+            if e' != e then return .visit e'
+        if e.isRawNatLit then
+          let e' ← foldRawNatLit e
+          if e' != e then return .visit e'
+        return .continue
+      match (← pre e) with
+      | .done e  => pure e
+      | .visit e => visit lazyLets e
+      | .continue e? =>
+        let e := e?.getD e
+        match (← preReduce? e) with
+        | .done e' => return e'
+        | .visit e' => return (← visit lazyLets e')
+        | .continue e''? =>
+        let e := e''?.getD e
+        match e with
+        | .forallE ..    => visitForall #[] e
+        | .lam ..        => visitLambda #[] e
+        | .letE _ t _ _ nondep =>
+          if ← shouldBeLazy nondep t then
+            visitLetLazy lazyLets #[] #[] e
+          else
+            visitLetEager #[] e
+        | .app ..        => visitApp e
+        | .mdata _ b     => visitPost (e.updateMData! (← visit lazyLets b))
+        | .proj _ _ b    => visitPost (e.updateProj! (← visit lazyLets b))
+        | _              => visitPost e
+  StateRefT'.run (visit {} input) cache
+
 set_option compiler.exportBorrowAnnotation true in
 @[export lean_dsimp]
 private partial def dsimpImpl (e : Expr) : SimpM Expr := do
@@ -530,6 +1273,31 @@ private partial def dsimpImpl (e : Expr) : SimpM Expr := do
       (skipInstances := !cfg.instances)
       (pre := pre)
       (post := post)
+
+private partial def dsimpFast (e : Expr) : SimpM Expr := do
+  let cfg ← getConfig
+  unless cfg.dsimp do
+    return e
+  let s0 ← get
+  let pre :=
+    doNotVisitNoPost isOfNatNatLit ``OfNat.ofNat >>
+    doNotVisitNoPost isOfScientificLit ``OfScientific.ofScientific >>
+    doNotVisitNoPost isCharLit ``Char.ofNat >>
+    doNotVisitProofs
+  try
+    withInDSimpWithCache fun cache =>
+      dsimpTransformFast e cache cfg pre dsimpReduceLazy
+  catch ex =>
+    match ex with
+    | .internal id _ =>
+      if id == dsimpFastBailExceptionId then
+        set s0
+        let r ← dsimpImpl e
+        modify fun s => { s with dsimpCache := {} }
+        return r
+      else
+        throw ex
+    | _ => throw ex
 
 def visitFn (e : Expr) : SimpM Result := do
   let f := e.getAppFn
@@ -767,6 +1535,17 @@ def dsimpMainCore (e : Expr) (ctx : Context) (s : State := {}) (methods : Method
   recordSimpUses s
   return (r, s)
 
+private def dsimpMainCoreWithSimprocs (e : Expr) (ctx : Context) (s : State) (simprocs : SimprocsArray)
+    (methods : Methods) : MetaM (Expr × State) := do
+  let useFast := canUseFastDSimp ctx simprocs (← getOptions) &&
+    !(← isDiagnosticsEnabled) &&
+    !(← isTracingEnabledFor `Debug.Meta.Tactic.simp) &&
+    !(← isTracingEnabledFor `Meta.Tactic.simp.rewrite)
+  let (r, s) ← SimpM.run ctx s methods <| withCatchingRuntimeEx <|
+    if useFast then dsimpFast e else dsimp e
+  recordSimpUses s
+  return (r, s)
+
 def dsimpMain (e : Expr) (ctx : Context) (stats : Stats := {}) (methods : Methods := {}) : MetaM (Expr × Stats) := do
   let (r, s) ← dsimpMainCore e ctx { stats with } methods
   return (r, { s with })
@@ -795,7 +1574,8 @@ def simp (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (disc
 
 def dsimp (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[])
     (stats : Stats := {}) : MetaM (Expr × Stats) := do profileitM Exception "dsimp" (← getOptions) do
-  Simp.dsimpMain e ctx stats (methods := Simp.mkDefaultMethodsCore simprocs )
+  let (r, s) ← Simp.dsimpMainCoreWithSimprocs e ctx { stats with } simprocs (methods := Simp.mkDefaultMethodsCore simprocs)
+  return (r, { s with })
 
 /-- See `simpTarget`. This method assumes `mvarId` is not assigned, and we are already using `mvarId`s local context. -/
 def simpTargetCore (mvarId : MVarId) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (discharge? : Option Simp.Discharge := none)
@@ -960,32 +1740,45 @@ def dsimpGoal (mvarId : MVarId) (ctx : Simp.Context) (simprocs : SimprocsArray :
    mvarId.withContext do
     mvarId.checkNotAssigned `simp
     let mut mvarIdNew := mvarId
-    let mut stats : Stats := stats
+    let mut s : Simp.State := { stats with }
+    let methods := Simp.mkDefaultMethodsCore simprocs
+    let shareDSimpCache :=
+      simprocs.all (fun sp => sp.pre.root.isEmpty && sp.post.root.isEmpty) &&
+      !(← isDiagnosticsEnabled) &&
+      !(← isTracingEnabledFor `Meta.Tactic.simp.rewrite) &&
+      !(← isTracingEnabledFor `Debug.Meta.Tactic.simp)
     for fvarId in fvarIdsToSimp do
+      if !shareDSimpCache then
+        s := { s with dsimpCache := {} }
       let type ← instantiateMVars (← fvarId.getType)
-      let (typeNew, stats') ← dsimp type ctx simprocs
-      stats := stats'
+      let (typeNew, s') ← profileitM Exception "dsimp" (← getOptions) do
+        Simp.dsimpMainCoreWithSimprocs type ctx s simprocs methods
+      s := s'
       if typeNew.isFalse then
         mvarIdNew.assign (← mkFalseElim (← mvarIdNew.getType) (mkFVar fvarId))
-        return (none, stats)
+        return (none, { s with })
       if typeNew != type then
         mvarIdNew ← mvarIdNew.replaceLocalDeclDefEq fvarId typeNew
+        s := { s with cache := {}, congrCache := {}, dsimpCache := {} }
     if simplifyTarget then
+      if !shareDSimpCache then
+        s := { s with dsimpCache := {} }
       let target ← mvarIdNew.getType
-      let (targetNew, stats') ← dsimp target ctx simprocs stats
-      stats := stats'
+      let (targetNew, s') ← profileitM Exception "dsimp" (← getOptions) do
+        Simp.dsimpMainCoreWithSimprocs target ctx s simprocs methods
+      s := s'
       if targetNew.isTrue then
         mvarIdNew.assign (mkConst ``True.intro)
-        return (none, stats)
+        return (none, { s with })
       if let some (_, lhs, rhs) := targetNew.consumeMData.eq? then
         if (← withReducible <| isDefEq lhs rhs) then
           mvarIdNew.assign (← mkEqRefl lhs)
-          return (none, stats)
+          return (none, { s with })
       if target != targetNew then
         mvarIdNew ← mvarIdNew.replaceTargetDefEq targetNew
       pure () -- FIXME: bug in do notation if this is removed?
     if ctx.config.failIfUnchanged && mvarId == mvarIdNew then
       throwError "`dsimp` made no progress"
-    return (some mvarIdNew, stats)
+    return (some mvarIdNew, { s with })
 
 end Lean.Meta

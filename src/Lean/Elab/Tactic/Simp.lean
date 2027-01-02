@@ -520,6 +520,37 @@ def setSimpParams (stx : TSyntax `tactic) (params : Array Syntax) : TSyntax `tac
 
 @[inline] def simpOnlyBuiltins : List Name := [``eq_self, ``iff_self]
 
+private builtin_initialize simpOnlyBuiltinsCache :
+    IO.Ref (Array ((Bool × Bool × Bool × Bool × Bool) × SimpTheorems)) ← IO.mkRef #[]
+
+private def getSimpOnlyBuiltins : MetaM SimpTheorems := do
+  let env ← getEnv
+  let opts ← getOptions
+  if env.isImportedConst ``eq_self && env.isImportedConst ``iff_self &&
+     !(← isDiagnosticsEnabled) &&
+     !(← isTracingEnabledFor `Meta.Tactic.simp) &&
+     !simp.rfl.checkTransparency.get opts then
+    let useDefEq := backward.dsimp.useDefEqAttr.get opts
+    let eqDefEq := defeqAttr.hasTag env ``eq_self
+    let eqBwdDefEq := backwardDefeqAttr.hasTag env ``eq_self
+    let iffDefEq := defeqAttr.hasTag env ``iff_self
+    let iffBwdDefEq := backwardDefeqAttr.hasTag env ``iff_self
+    let key := (useDefEq, eqDefEq, eqBwdDefEq, iffDefEq, iffBwdDefEq)
+    let entries ← simpOnlyBuiltinsCache.get
+    if let some (_, cached) := entries.find? (·.1 == key) then
+      return cached
+    let thms ← simpOnlyBuiltins.foldlM (·.addConst ·) ({} : SimpTheorems)
+    simpOnlyBuiltinsCache.modify fun arr =>
+      if arr.any (·.1 == key) then
+        arr
+      else if arr.size < 4 then
+        arr.push (key, thms)
+      else
+        arr.set! 0 (key, thms)
+    return thms
+  else
+    simpOnlyBuiltins.foldlM (·.addConst ·) ({} : SimpTheorems)
+
 structure MkSimpContextResult where
   ctx              : Simp.Context
   simprocs         : Simp.SimprocsArray
@@ -571,7 +602,7 @@ def mkSimpContext (stx : Syntax) (eraseLocal : Bool) (kind := SimpKind.simp)
   let dischargeWrapper ← mkDischargeWrapper stx[2]
   let simpOnly := !stx[simpOnlyPos].isNone
   let mut simpTheorems ← if simpOnly then
-    simpOnlyBuiltins.foldlM (·.addConst ·) ({} : SimpTheorems)
+    getSimpOnlyBuiltins
   else
     simpTheorems
   let simprocs ← if simpOnly then pure {} else Simp.getSimprocs

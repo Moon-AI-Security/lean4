@@ -466,36 +466,58 @@ def simpMatch : Simproc := fun e => do
   simpMatchCore declName e
 
 def rewritePre (rflOnly := false) : Simproc := fun e => do
+  let dbg ← isTracingEnabledFor `Debug.Meta.Tactic.simp
   for thms in (← getContext).simpTheorems do
+    if !dbg && thms.pre.root.isEmpty then continue
     if let some r ← rewrite? e thms.pre thms.erased (tag := "pre") (rflOnly := rflOnly) then
       return .visit r
   return .continue
 
 def rewritePost (rflOnly := false) : Simproc := fun e => do
+  let dbg ← isTracingEnabledFor `Debug.Meta.Tactic.simp
   for thms in (← getContext).simpTheorems do
+    if !dbg && thms.post.root.isEmpty then continue
     if let some r ← rewrite? e thms.post thms.erased (tag := "post") (rflOnly := rflOnly) then
       return .visit r
   return .continue
 
 def drewritePre : DSimproc := fun e => do
+  let dbg ← isTracingEnabledFor `Debug.Meta.Tactic.simp
   for thms in (← getContext).simpTheorems do
+    if !dbg && thms.pre.root.isEmpty then continue
     if let some r ← rewrite? e thms.pre thms.erased (tag := "dpre") (rflOnly := true) then
       return .visit r.expr
   return .continue
 
 def drewritePost : DSimproc := fun e => do
+  let dbg ← isTracingEnabledFor `Debug.Meta.Tactic.simp
   for thms in (← getContext).simpTheorems do
+    if !dbg && thms.post.root.isEmpty then continue
     if let some r ← rewrite? e thms.post thms.erased (tag := "dpost") (rflOnly := true) then
       return .visit r.expr
   return .continue
 
 def dpreDefault (s : SimprocsArray) : DSimproc :=
-  drewritePre >>
-  userPreDSimprocs s
+  if s.all (·.pre.root.isEmpty) then
+    fun e => do
+      if (← isTracingEnabledFor `Debug.Meta.Tactic.simp) then
+        (drewritePre >> userPreDSimprocs s) e
+      else
+        drewritePre e
+  else
+    drewritePre >>
+    userPreDSimprocs s
 
 def dpostDefault (s : SimprocsArray) : DSimproc :=
-  drewritePost >>
-  userPostDSimprocs s
+  if s.all (·.post.root.isEmpty) then
+    fun e => do
+      if (← isTracingEnabledFor `Debug.Meta.Tactic.simp) then
+        (drewritePost >> userPostDSimprocs s) e
+      else
+        drewritePost e
+  else
+    drewritePost >>
+    userPostDSimprocs s
 
 /--
 Discharge procedure for the ground/symbolic evaluator.
